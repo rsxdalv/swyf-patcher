@@ -8,7 +8,7 @@ import time
 import urllib.request
 import urllib.error
 from typing import Dict, Any, List, Optional
-from config import load_config
+from config import load_config, resolve_chat_endpoint, is_provider_active
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SWYF-Gateway/2.0"
 
@@ -32,13 +32,15 @@ OPENAI_STANDARD_FIELDS = {
     "seed", "tools", "tool_choice", "parallel_tool_calls", "user"
 }
 
-# Provider priority hierarchy (Fast & Free first -> High quality -> Fallback)
-PROVIDER_PRIORITY = ["groq", "deepseek", "openrouter"]
+# Provider priority hierarchy. A user-configured custom OpenAI-compatible endpoint
+# (e.g. a local Ollama / LM Studio server) goes first, then Fast & Free -> High quality -> Fallback.
+PROVIDER_PRIORITY = ["custom", "groq", "deepseek", "openrouter"]
 
 class MultiProviderPool:
     def __init__(self):
         self.lock = threading.Lock()
         self.indices = {
+            "custom": 0,
             "groq": 0,
             "deepseek": 0,
             "openrouter": 0
@@ -49,6 +51,7 @@ class MultiProviderPool:
             "failed_requests": 0,
             "last_latency_ms": 0,
             "provider_usage": {
+                "custom": 0,
                 "groq": 0,
                 "deepseek": 0,
                 "openrouter": 0
@@ -123,19 +126,31 @@ def _normalize_response(res_json: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             return None
     return res_json
 
-def _send_single(endpoint: str, body: Dict[str, Any], headers: Dict[str, str]) -> Optional[Dict[str, Any]]:
+def _send_single(endpoint: str, body: Dict[str, Any], headers: Dict[str, str], timeout: int = 25) -> Optional[Dict[str, Any]]:
     req_data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(endpoint, data=req_data, headers=headers, method="POST")
     start_time = time.time()
-    with urllib.request.urlopen(req, timeout=25) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         elapsed_ms = int((time.time() - start_time) * 1000)
         pool.stats["last_latency_ms"] = elapsed_ms
         res_json = json.loads(resp.read().decode("utf-8"))
         return _normalize_response(res_json)
 
-def forward_request(payload: Dict[str, Any], provider: str, api_key: str, model_override: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    endpoint = PROVIDER_ENDPOINTS.get(provider)
-    if not endpoint or not api_key:
+def get_provider_endpoint(provider: str, cfg: Dict[str, Any]) -> str:
+    if provider == "custom":
+        return resolve_chat_endpoint(cfg.get("custom_base_url", ""))
+    return PROVIDER_ENDPOINTS.get(provider, "")
+
+def get_provider_model(provider: str, cfg: Dict[str, Any]) -> str:
+    if provider == "custom":
+        return str(cfg.get("custom_model", "")).strip()
+    return DEFAULT_MODELS.get(provider, "")
+
+def forward_request(payload: Dict[str, Any], provider: str, api_key: str, model_override: Optional[str] = None,
+                    endpoint: Optional[str] = None, timeout: int = 25) -> Optional[Dict[str, Any]]:
+    endpoint = endpoint or PROVIDER_ENDPOINTS.get(provider)
+    # Custom OpenAI-compatible servers (e.g. local Ollama / LM Studio) may not need an API key.
+    if not endpoint or (not api_key and provider != "custom"):
         return None
 
     model = model_override or DEFAULT_MODELS.get(provider, "deepseek/deepseek-v4-flash")
@@ -165,9 +180,10 @@ def forward_request(payload: Dict[str, Any], provider: str, api_key: str, model_
 
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key.strip()}",
         "User-Agent": USER_AGENT
     }
+    if api_key and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
     if provider == "openrouter":
         headers["HTTP-Referer"] = "https://github.com/altuux/swyf-patcher"
         headers["X-Title"] = "SWYF Toolkit"
@@ -188,7 +204,7 @@ def forward_request(payload: Dict[str, Any], provider: str, api_key: str, model_
             if isinstance(attempt_body.get("max_tokens"), int) and attempt_body["max_tokens"] < 1024:
                 attempt_body["max_tokens"] = 1024
         try:
-            res = _send_single(endpoint, attempt_body, headers)
+            res = _send_single(endpoint, attempt_body, headers, timeout)
             if res is None:
                 print(f"[!] {provider.upper()} ({candidate_model}) returned empty content (reasoning exhausted max_tokens), trying next...")
                 continue
@@ -208,7 +224,7 @@ def forward_request(payload: Dict[str, Any], provider: str, api_key: str, model_
             if e.code == 400 and isinstance(attempt_body.get("response_format"), dict) and attempt_body["response_format"].get("type") == "json_schema":
                 _downgrade_json_schema_to_json_object(attempt_body)
                 try:
-                    return _send_single(endpoint, attempt_body, headers)
+                    return _send_single(endpoint, attempt_body, headers, timeout)
                 except Exception as retry_err:
                     print(f"[!] {provider.upper()} schema fallback failed: {retry_err}")
                     return None
@@ -245,7 +261,7 @@ class GameProxyHandler(http.server.BaseHTTPRequestHandler):
 
         config = load_config()
         configured_keys = config.get("keys", {})
-        active_providers = [p for p in PROVIDER_PRIORITY if configured_keys.get(p)]
+        active_providers = [p for p in PROVIDER_PRIORITY if is_provider_active(config, p)]
 
         pool.stats["total_requests"] += 1
         response = None
@@ -256,19 +272,29 @@ class GameProxyHandler(http.server.BaseHTTPRequestHandler):
 
         for provider in active_providers:
             keys = configured_keys.get(provider, [])
-            model = DEFAULT_MODELS.get(provider)
+            model = get_provider_model(provider, config)
+            endpoint = get_provider_endpoint(provider, config)
+            timeout = 25
+            if provider == "custom":
+                # Keyless servers (Ollama, LM Studio, llama.cpp...) get a single no-auth attempt.
+                keys = keys or [""]
+                try:
+                    timeout = int(config.get("custom_timeout", 120))
+                except (TypeError, ValueError):
+                    timeout = 120
 
             for _ in range(len(keys)):
                 key = pool.get_next_key(provider, keys)
-                if not key:
+                if key is None:
                     break
 
-                print(f"[*] Dispatching call to {provider.upper()} (Key: {key[:8]}..., Model: {model})...")
-                response = forward_request(payload, provider, key, model)
+                key_label = f"{key[:8]}..." if key else "none"
+                print(f"[*] Dispatching call to {provider.upper()} (Key: {key_label}, Model: {model})...")
+                response = forward_request(payload, provider, key, model, endpoint, timeout)
                 if response:
                     successful_provider = provider
                     break
-                print(f"[!] {provider.upper()} key {key[:8]}... failed or rate-limited, trying next...")
+                print(f"[!] {provider.upper()} key {key_label} failed or rate-limited, trying next...")
 
             if response:
                 break
@@ -297,8 +323,7 @@ def run_proxy(port: int = 8888):
 
     httpd = ThreadedHTTPServer(server_address, GameProxyHandler)
     cfg = load_config()
-    keys = cfg.get("keys", {})
-    active = [p.upper() for p in PROVIDER_PRIORITY if keys.get(p)]
+    active = [p.upper() for p in PROVIDER_PRIORITY if is_provider_active(cfg, p)]
 
     print(f"[+] SWYF AI Multi-Provider Gateway listening on http://127.0.0.1:{port}/")
     print(f"[*] Priority Hierarchy: {' -> '.join(active) if active else 'NO KEYS CONFIGURED'}")

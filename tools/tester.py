@@ -58,7 +58,7 @@ def find_local_json() -> Optional[str]:
     candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
     return candidates[0]
 
-def test_provider_key(provider: str, api_key: str, model: str) -> bool:
+def test_provider_key(provider: str, api_key: str, model: str, endpoint: Optional[str] = None, timeout: int = 12) -> bool:
     print(f"\n[*] Testing connection to {provider.upper()} API...")
     
     endpoints = {
@@ -68,7 +68,7 @@ def test_provider_key(provider: str, api_key: str, model: str) -> bool:
     }
     
     prov = provider.lower()
-    endpoint = endpoints.get(prov)
+    endpoint = endpoint or endpoints.get(prov)
     if not endpoint:
         print(f"[!] Unknown provider: {provider}")
         return False
@@ -81,9 +81,10 @@ def test_provider_key(provider: str, api_key: str, model: str) -> bool:
 
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key.strip()}",
         "User-Agent": USER_AGENT
     }
+    if api_key and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
     if prov == "openrouter":
         headers["HTTP-Referer"] = "https://github.com/altuux/swyf-patcher"
         headers["X-Title"] = "SWYF Toolkit"
@@ -99,11 +100,11 @@ def test_provider_key(provider: str, api_key: str, model: str) -> bool:
 
         req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=12) as res:
+            with urllib.request.urlopen(req, timeout=timeout) as res:
                 res_data = json.loads(res.read().decode("utf-8"))
                 choice = res_data.get("choices", [{}])[0]
                 msg = choice.get("message", {})
-                reply = msg.get("content") or msg.get("reasoning") or "OK"
+                reply = msg.get("content") or msg.get("reasoning") or msg.get("reasoning_content") or "OK"
                 print(f"[+] Provider response ({candidate_model}): \"{reply.strip()[:60]}\"")
                 print(f"[+] {provider.upper()} API Key is VALID and ACTIVE!")
                 return True

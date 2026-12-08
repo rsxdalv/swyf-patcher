@@ -12,8 +12,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "keys": {
         "groq": [],
         "deepseek": [],
-        "openrouter": []
+        "openrouter": [],
+        "custom": []
     },
+    # Custom OpenAI-compatible endpoint (Ollama, LM Studio, llama.cpp, vLLM, LiteLLM, ...)
+    "custom_base_url": "",
+    "custom_model": "",
+    "custom_timeout": 120,
     "fallback_provider": "openrouter",
     "fallback_model": "deepseek/deepseek-v4-flash",
     "auto_retry_count": 3
@@ -53,3 +58,29 @@ def save_config(config: Dict[str, Any]) -> bool:
     except Exception as e:
         print(f"[!] Error: Could not save config to {path}: {e}")
         return False
+
+def resolve_chat_endpoint(base_url: str) -> str:
+    """Turn a user-entered base URL into a full chat-completions URL.
+
+    "http://localhost:11434/v1"                -> ".../v1/chat/completions"
+    "http://localhost:1234"                    -> ".../v1/chat/completions"
+    "https://host/v1/chat/completions"         -> unchanged
+    """
+    url = (base_url or "").strip().rstrip("/")
+    if not url:
+        return ""
+    if "://" not in url:
+        url = "http://" + url
+    if url.endswith("/chat/completions"):
+        return url
+    scheme_end = url.index("://") + 3
+    if "/" not in url[scheme_end:]:
+        url += "/v1"
+    return url + "/chat/completions"
+
+def is_provider_active(cfg: Dict[str, Any], provider: str) -> bool:
+    """Built-in providers are active when they have keys. The custom OpenAI-compatible
+    provider is active when a base URL and model are set (API key is optional)."""
+    if provider == "custom":
+        return bool(str(cfg.get("custom_base_url", "")).strip() and str(cfg.get("custom_model", "")).strip())
+    return bool(cfg.get("keys", {}).get(provider))

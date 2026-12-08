@@ -45,6 +45,7 @@ The included AI Gateway runs locally on port 8888 and routes game calls to exter
    - **Groq** (*Recommended, 100% Free & Fastest*): [console.groq.com/keys](https://console.groq.com/keys)
    - **DeepSeek**: [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys)
    - **OpenRouter**: [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys)
+   - **Custom OpenAI-compatible endpoint** (Ollama, LM Studio, llama.cpp, vLLM, LiteLLM, OpenAI, ...): choose `[4] Custom OpenAI-compatible endpoint`, then set the **base URL** (e.g. `http://localhost:11434/v1`) and **model name** (e.g. `llama3.1:8b`). An API key is optional, so local servers need none. When configured, the custom endpoint is tried **first**, then the gateway cascades to Groq -> DeepSeek -> OpenRouter if you've added keys for them.
 4. (Optional) Run `[3] Test All Active Keys` to verify connection.
 5. Select `[1] Launch AI Gateway`. Keep this window open in the background while hosting.
 6. Start the game and host your lobby. In-game AI calls are routed through the local gateway automatically.
